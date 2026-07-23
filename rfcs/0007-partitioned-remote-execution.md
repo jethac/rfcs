@@ -20,7 +20,10 @@ This RFC standardizes three things, and deliberately nothing more:
 1. **Partition marking** — a small, versioned metadata object attached to an
    RFC-0005 subgraph (or a group, for flat workflows) that designates its
    contents for remote execution, plus the queue-time compilation of that
-   boundary into gateway/bridge nodes.
+   boundary into gateway/bridge nodes — including compilation of
+   asset-residency constraints (an asset tagged *on-prem only* prevents any
+   partition that uses it from routing to rented hardware, while still
+   permitting operator-controlled machines).
 2. **A boundary-value bundle format** (`comfy.partition.bundle.v1`) — a
    pickle-free, safetensors-based container for the values that cross the
    partition boundary, with explicit portability rules: tensors, JSON-compatible
@@ -258,9 +261,14 @@ flattening, on the API-format prompt. For each enabled partition:
   "outputs": [
     { "key": "output_0000", "type": "LATENT", "source_node": "17", "source_output": 0 }
   ],
-  "backend_options": {}
+  "runner": { "profile": "comfyui", "gpu_type": "any", "min_gpu_ram_gb": 48, "keep_warm": false }
 }
 ```
+
+The marking metadata's `backend_options` compiles into the job spec's `runner`
+object: the runtime-environment requirements the backend must satisfy (a named
+runner profile plus GPU constraints), kept separate from provider-specific
+knobs so the job spec stays backend-portable.
 
 The remote prompt preserves original node IDs, which is what makes node-level
 progress mapping (Part 3) trivial. `PartitionInput` / `PartitionOutput` are
@@ -315,7 +323,11 @@ ComfyUI while relaying the websocket stream (Part 3), upload output bundles,
 and either tear down or keep the pod warm per `keep_warm`. It emits the
 optional lifecycle events (`provisioning_started`, `runner_starting`,
 `provisioning_failed` with `retry_seconds`) so the local canvas can show
-"renting RTX 6000 Ada…" honestly instead of a dead progress bar. RunPod is the
+"renting RTX 6000 Ada…" honestly instead of a dead progress bar. Runner
+profiles may pin model weights declaratively (repo + revision + destination);
+the worker stages them at its first job, with `weights_staging` progress
+relayed into the graph, so the runner image itself stays model-agnostic —
+one image serves every workflow. RunPod is the
 default only in the sense that it is the first-supported, fully-worked cloud
 path — nothing in core imports it.
 
@@ -342,10 +354,62 @@ above, and nothing else:
 
 That the Vast.ai backend differs from the RunPod one only in step 1 and step 4
 is the design claim being made: the provider surface is provisioning and
-teardown, full stop. **Comfy Cloud can implement this same interface** — its
+teardown, full stop. The existing implementation proves this claim in the
+strongest available form — its Vast.ai support is not code at all, but a
+declarative JSON spec interpreted by a generic REST-connector engine, with
+differential tests pinning it to the behavior of the hand-written connector it
+replaced. A provider whose API is plain REST can be added *as data*. **Comfy Cloud can implement this same interface** — its
 "provision" step is scheduling onto its own fleet — which gives Comfy Cloud a
 hybrid local/cloud story with no special-casing in core, on equal footing with
 every other backend.
+
+#### Data residency: on-prem-only assets
+
+Studios adopt hybrid execution under a hard constraint this protocol must
+respect rather than work around: some assets — licensed models, NDA'd
+character meshes, unannounced-project inputs — are not permitted to leave the
+building, no matter how cheap the rented GPU is. Whole-graph tools force an
+all-or-nothing answer. Partitioning can do better: let the *graph* decide what
+is allowed to leave.
+
+Two small, composable pieces:
+
+1. **Backends declare a residency class**: `"on-prem"` (execution on
+   infrastructure the operator controls — the loopback backend, a LAN machine,
+   a studio fleet worker) or `"cloud"` (rented third-party hardware). The
+   class is a property of the backend registration, visible in the
+   configuration UI.
+2. **Assets carry a residency tag.** An asset marked `on-prem` taints every
+   value derived from it: the taint enters at the node whose widget references
+   the asset (a checkpoint name, a LoRA, a loaded file) and propagates
+   downstream along graph links. A partition is *cloud-eligible* only if no
+   tainted asset is referenced inside it and no tainted value crosses into it.
+   Otherwise its eligible backends are restricted to the `on-prem` class —
+   offload to the machine upstairs or the studio fleet stays allowed; a rented
+   pod does not.
+
+Enforcement is layered, like boundary validation: the queue-time compiler
+computes taint from the flattened prompt (asset references are widget values,
+so this is static analysis, not runtime tracking) and fails a cloud-backed
+partition *before* anything is uploaded or provisioned, naming the tainted
+asset and the node that introduced it:
+
+> `Partition uses "studioX_hero_character.safetensors", which is tagged
+> on-prem only. Choose an on-prem backend for this partition, or remove the
+> asset.`
+
+Backends of class `cloud` additionally MUST refuse a job spec whose
+`residency` field (compiled from the taint analysis into
+`comfy.partition.job.v1`) is `"on-prem"` — the client-side check is UX, the
+backend-side check is the guarantee.
+
+How assets *acquire* the tag is deliberately left to implementations in v1 (a
+path-pattern policy file, per-model sidecar metadata, or a future core asset
+registry — see unresolved question 9); the protocol standardizes only the tag
+semantics, the taint propagation rule, and the two-sided enforcement. The tag
+also composes with everything else in this RFC unchanged: a tainted partition
+still gets full progress relay, caching, and bundles — it is a routing
+constraint, not a feature fork.
 
 #### Required behavior (normative)
 
@@ -459,21 +523,28 @@ by the backend, enabling resume after a dropped connection
 (e.g. `GET …/jobs/{id}/events?after={sequence}` on hosted backends; loopback
 relays live and re-polls `/history` on gaps).
 
-Captured and normalized events:
+The relay's event vocabulary has two layers. **Native execution events** are
+the remote ComfyUI's own websocket types, forwarded unchanged (with sequence
+numbers added): `execution_submitted`, `execution_start`, `executing`,
+`execution_cached`, `progress`, `progress_state`, `executed`, and the terminal
+`execution_success` / `execution_error` / `execution_cancelled`. Forwarding
+them verbatim means the relay never lags ComfyUI's event schema — a new native
+event type flows through without a protocol revision. **Executor-added
+lifecycle events** wrap them:
 
 | `type` | Payload highlights |
 |---|---|
-| `staging` | input bundles uploading |
 | `provisioning_started` / `runner_starting` / `provisioning_failed` | backend-lifecycle (optional; loopback never emits them), `retry_seconds` on failure |
-| `execution_submitted` / `execution_start` | `prompt_id` |
-| `executing` | `node_id` — the **original** internal node ID |
-| `execution_cached` | `data.nodes`: cached original node IDs |
-| `progress` | `node_id`, `value`, `max` (node-local), plus computed `overall_progress` 0–100 for the whole partition |
-| `preview` | `node_id`, `mime_type`, `data_base64` — live previews (websocket binary preview frames and preview/output images), **capped at 2 MiB per preview** |
-| `executed` | `node_id`, output descriptors |
-| `execution_success` / `execution_error` / `execution_cancelled` | terminal remote states; errors carry the failing `node_id` and message |
-| `result_uploading` | output bundles uploading |
-| `partition_completed` / `partition_failed` | terminal partition states, `job_id` / `error` |
+| `weights_staging` | pinned runner weights downloading before the first job: `repo_id`, `file`, `downloaded_files`, `total_files` (optional; only for backends with declarative weight staging) |
+| `partition_staging` | input bundles staging to the runner |
+| `preview` | `node_id`, `mime_type`, `data_base64` — websocket binary preview frames and preview/output images, normalized to JSON, **capped at 2 MiB per preview** |
+| `partition_uploading` | output bundles uploading |
+
+Lifecycle and progress events carry a computed `overall_progress` 0–100 for
+the partition as a whole. The authoritative terminal state is the *job
+status* reported by the backend (completed / failed / cancelled), not any
+single event — a consumer that misses the tail of the stream still converges
+by polling job status.
 
 Because the remote prompt preserves original node IDs (Part 1), `node_id` in
 these events is directly meaningful to the local frontend. Binary preview
@@ -605,10 +676,21 @@ Purely additive; no breaking change.
   forking the UX, exactly as the `vast` walk-through demonstrates.
   `comfy-remote-nodes` can adopt the relay event schema for its missing
   streaming-execute, and the bundle format for composite values.
-- **A working end-to-end implementation** of all three parts (marking UI,
-  compiler, bundle format, bridge nodes, websocket relay against a hosted
-  backend) exists today as a third-party node pack and can be offered as the
-  starting point for the reference implementation.
+- **A working end-to-end implementation** of all three parts is public and
+  installable today: the
+  [`cloud-offload` node pack](https://registry.comfy.org/publishers/jethac/nodes/cloud-offload)
+  (marking UI, queue-time compiler, gateway/bridge nodes, relay consumption;
+  [source](https://github.com/jethac/ComfyUI-Cloud-Offload)) paired with the
+  [`cloud-offload` coordinator](https://github.com/jethac/cloud-offload)
+  (bundle library, job queue, RunPod backend, declarative-spec Vast.ai
+  backend, worker/relay implementation). Both Apache-2.0, offered as the
+  starting point for a reference implementation. The full loop has been
+  exercised on real rented hardware end to end — provisioning lifecycle,
+  24-event relay, byte-verified output bundles, confirmed teardown — for
+  under $0.10 per run, and a designed-but-unbuilt
+  [fleet backend](https://github.com/jethac/cloud-offload/blob/main/docs/fleet-provider.md)
+  (studio LAN machines as an on-prem backend class) shows where the
+  residency model above lands next.
 
 ## Prior art
 
@@ -678,6 +760,12 @@ Purely additive; no breaking change.
 8. **Event durability window.** How long must hosted backends retain the
    sequenced event log for resume, and is `after={sequence}` polling the right
    resume primitive versus a resumable stream?
+9. **Asset residency tagging mechanism.** Where does the on-prem tag live —
+   a user-maintained path-pattern policy, sidecar metadata next to the model
+   file, or a core asset registry if one emerges? And should taint propagation
+   have an explicit laundering escape (an "I know what I'm doing" node that
+   clears the tag, with an audit event), or is that hole worse than the
+   friction it removes?
 
 ---
 
